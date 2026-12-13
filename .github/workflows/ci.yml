@@ -38,3 +38,6 @@ jobs:
             CODE_SIGN_STYLE=Manual \
             DEVELOPMENT_TEAM="" \
             build
+
+      - name: Bluetooth lifecycle regression checks
+        run: bash Tests/run-bluetooth-tests.sh

@@ -5,48 +5,108 @@
 //  Created by David Williames on 11/1/21.
 //
 
-import Foundation
+import Cocoa
 @preconcurrency import CoreBluetooth
 
 @MainActor
 class BluetoothManager: NSObject {
 
-    var stopOnFirstConnection = true
-
-    // Singleton for managing it all
     static let shared = BluetoothManager()
 
-    var centralManager: CBCentralManager?
-
+    private(set) var centralManager: CBCentralManager?
     var onCentralManagerStateChange: (CBCentralManager?) -> Void = { _ in }
+    var onConnectedPeripheralChange: (CBPeripheral?) -> Void = { _ in }
 
-    var onConnectedPeripheralChange: (CBPeripheral?) -> Void = { _ in  }
-    private var connectPeripheralRSSI: NSNumber?
-
-    /// The peripheral we are attempting to connect to (set in didDiscover)
     private var pendingPeripheral: CBPeripheral?
-
-    /// The peripheral that is fully connected (set in didConnect, cleared in didDisconnect)
     private(set) var connectedPeripheral: CBPeripheral?
+    private var knownPeripheralID: UUID?
+    private var isSleeping = false
+    private var wakeTimer: Timer?
 
     override init() {
         super.init()
+        let notifications = NSWorkspace.shared.notificationCenter
+        notifications.addObserver(self, selector: #selector(systemWillSleep),
+                                  name: NSWorkspace.willSleepNotification, object: nil)
+        notifications.addObserver(self, selector: #selector(systemDidWake),
+                                  name: NSWorkspace.didWakeNotification, object: nil)
         startScanning()
     }
 
     func startScanning() {
         if centralManager == nil {
             centralManager = CBCentralManager(delegate: self, queue: nil)
+        } else {
+            reconnect()
         }
     }
 
     func reconnect() {
-        // Try connected peripheral first, then pending
-        let peripheral = connectedPeripheral ?? pendingPeripheral
-        guard let peripheral, peripheral.state == .disconnected else {
+        guard !isSleeping, wakeTimer == nil,
+              let central = centralManager, central.state == .poweredOn,
+              pendingPeripheral == nil, connectedPeripheral == nil else { return }
+
+        if let id = knownPeripheralID,
+           let peripheral = central.retrievePeripherals(withIdentifiers: [id]).first {
+            connect(peripheral, using: central)
             return
         }
-        centralManager?.connect(peripheral, options: nil)
+
+        let alreadyConnected = central.retrieveConnectedPeripherals(
+            withServices: [DeskPeripheral.deskControlServiceUUID]
+        )
+        if let desk = alreadyConnected.first {
+            connect(desk, using: central)
+        } else if !central.isScanning {
+            dbg("Bluetooth: starting desk scan")
+            central.scanForPeripherals(withServices: nil, options: nil)
+        }
+    }
+
+    private func connect(_ peripheral: CBPeripheral, using central: CBCentralManager) {
+        central.stopScan()
+        pendingPeripheral = peripheral
+        knownPeripheralID = peripheral.identifier
+        dbg("Bluetooth: connecting to desk")
+        central.connect(peripheral, options: nil)
+    }
+
+    private func clearConnection() {
+        connectedPeripheral = nil
+        pendingPeripheral = nil
+        onConnectedPeripheralChange(nil)
+    }
+
+    @objc private func systemWillSleep() {
+        isSleeping = true
+        wakeTimer?.invalidate()
+        wakeTimer = nil
+        dbg("Bluetooth: suspending for sleep")
+        let peripheral = connectedPeripheral ?? pendingPeripheral
+        // Stop movement via the connection callback before cancelling the link.
+        clearConnection()
+        if let central = centralManager, central.state == .poweredOn {
+            central.stopScan()
+            if let peripheral {
+                central.cancelPeripheralConnection(peripheral)
+            }
+        }
+    }
+
+    @objc private func systemDidWake() {
+        isSleeping = false
+        wakeTimer?.invalidate()
+        // shortcut: fixed 3s wake grace; use a readiness signal if Core Bluetooth exposes one.
+        let timer = Timer(timeInterval: 3, repeats: false) { @Sendable [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.wakeTimer = nil
+                dbg("Bluetooth: resuming after wake")
+                self.reconnect()
+            }
+        }
+        wakeTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 }
 
@@ -54,109 +114,56 @@ extension BluetoothManager: CBCentralManagerDelegate {
 
     nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
         MainActor.assumeIsolated {
-            centralManager = central
+            guard central === centralManager else { return }
+            dbg("Bluetooth: state = \(central.state.rawValue)")
+            if central.state != .poweredOn {
+                // Core Bluetooth invalidates peripheral objects when its controller resets.
+                clearConnection()
+            }
             onCentralManagerStateChange(central)
-
-            print("[BluetoothManager] state -> \(central.state.rawValue) (poweredOn=\(central.state == .poweredOn))")
-
-            guard central.state == .poweredOn else {
-                return
-            }
-
-            if let peripheral = connectedPeripheral ?? pendingPeripheral, peripheral.state == .disconnected {
-                print("[BluetoothManager] reconnecting known peripheral \(peripheral.identifier)")
-                central.connect(peripheral, options: nil)
-                return
-            }
-
-            // Adopt any peripheral macOS already has connected on the IDÅSEN
-            // service — these will NOT show up via scanForPeripherals because
-            // they don't advertise while held by another connection.
-            let alreadyConnected = central.retrieveConnectedPeripherals(
-                withServices: [DeskPeripheral.deskControlServiceUUID]
-            )
-            if let desk = alreadyConnected.first {
-                print("[BluetoothManager] adopting already-connected peripheral \(desk.identifier) name=\(desk.name ?? "—")")
-                pendingPeripheral = desk
-                central.connect(desk, options: nil)
-                return
-            }
-
-            print("[BluetoothManager] no already-connected desk, starting advertising scan")
-            central.scanForPeripherals(withServices: nil, options: nil)
+            reconnect()
         }
     }
 
     nonisolated func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String : Any], rssi RSSI: NSNumber) {
-        // Extract Sendable primitives BEFORE crossing into the MainActor closure —
-        // `advertisementData` is `[String: Any]` and can't be sent across isolations.
         let localName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
-        let rssi = RSSI.intValue
-
         MainActor.assumeIsolated {
-            let cachedName = peripheral.name
-            // Match the desk's advertised name. Case-insensitive, and inspects
-            // `CBAdvertisementDataLocalNameKey` too so a desk that hasn't been
-            // paired before (and therefore has no `peripheral.name` yet) still
-            // matches on the first scan.
-            let looksLikeDesk = (cachedName?.lowercased().contains("desk") ?? false)
+            guard central === centralManager, central.state == .poweredOn,
+                  !isSleeping, wakeTimer == nil, central.isScanning,
+                  pendingPeripheral == nil, connectedPeripheral == nil else { return }
+
+            let looksLikeDesk = (peripheral.name?.lowercased().contains("desk") ?? false)
                 || (localName?.lowercased().contains("desk") ?? false)
-
-            guard pendingPeripheral != peripheral && connectedPeripheral != peripheral else {
-                return
-            }
             guard looksLikeDesk else { return }
-
-            let isClosestMatchingPeripheral = (connectPeripheralRSSI != nil && rssi < connectPeripheralRSSI!.intValue)
-
-            if pendingPeripheral == nil || isClosestMatchingPeripheral {
-                central.connect(peripheral, options: nil)
-                connectPeripheralRSSI = RSSI
-                pendingPeripheral = peripheral
-            }
+            connect(peripheral, using: central)
         }
     }
 
     nonisolated func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         MainActor.assumeIsolated {
-            guard peripheral == pendingPeripheral else {
-                return
-            }
-
-            if stopOnFirstConnection {
-                central.stopScan()
-            }
-
-            // Promote pending → connected
+            guard central === centralManager, central.state == .poweredOn,
+                  !isSleeping, wakeTimer == nil, peripheral == pendingPeripheral else { return }
             connectedPeripheral = peripheral
             pendingPeripheral = nil
+            dbg("Bluetooth: desk connected")
             onConnectedPeripheralChange(peripheral)
         }
     }
 
     nonisolated func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         MainActor.assumeIsolated {
-            if peripheral == connectedPeripheral {
-                connectedPeripheral = nil
-            }
-            if peripheral == pendingPeripheral {
-                pendingPeripheral = nil
-            }
-            connectPeripheralRSSI = nil
-
-            onConnectedPeripheralChange(nil)
+            guard central === centralManager,
+                  peripheral == connectedPeripheral || peripheral == pendingPeripheral else { return }
+            dbg("Bluetooth: desk disconnected (\(String(describing: error)))")
+            clearConnection()
         }
     }
 
     nonisolated func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         MainActor.assumeIsolated {
-            if peripheral == pendingPeripheral {
-                pendingPeripheral = nil
-            }
-            connectPeripheralRSSI = nil
-
-            onConnectedPeripheralChange(nil)
+            guard central === centralManager, peripheral == pendingPeripheral else { return }
+            dbg("Bluetooth: connection failed (\(String(describing: error)))")
+            clearConnection()
         }
     }
-
 }

@@ -63,13 +63,6 @@ class DeskController: NSObject {
         DeskController.shared = self
 
         autoStand.update()
-        NSWorkspace.shared.notificationCenter.addObserver(
-                self, selector: #selector(onWakeNote(note:)),
-                name: NSWorkspace.didWakeNotification, object: nil)
-    }
-
-    @objc func onWakeNote(note: NSNotification) {
-        BluetoothManager.shared.reconnect()
     }
 
 
@@ -108,20 +101,18 @@ class DeskController: NSObject {
 
     func stopMoving() {
         dbg("stopMoving()")
-        guard let characteristic = desk.controlCharacteristic else {
-            dbg("stopMoving: NO controlCharacteristic")
-            return
-        }
+        stopHoldTimer()
+        currentMovingDirection = .none
+        movingToPosition = nil
+        previousPosition = nil
+
+        guard desk.peripheral.state == .connected,
+              let characteristic = desk.controlCharacteristic else { return }
 
         if let data = Data(hexString: "FF00") {
             dbg("stopMoving: writing FF00")
             desk.peripheral.writeValue(data, for: characteristic, type: .withResponse)
         }
-
-        stopHoldTimer()
-        currentMovingDirection = .none
-        movingToPosition = nil
-        previousPosition = nil
     }
 
     func moveToPosition(_ position: Position) {
