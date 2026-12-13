@@ -52,13 +52,14 @@ class ViewController: NSViewController {
     func setup() {
 
         bluetoothManager.onConnectedPeripheralChange = { [weak self] peripheral in
-            self?.updateConnectionLabels()
-
-            guard let peripheral = peripheral else {
-                return
+            self?.controller?.stopMoving()
+            self?.controller?.autoStand.unschedule()
+            self?.controller = nil
+            DeskController.shared = nil
+            if let peripheral {
+                self?.setControllerFor(deskPeripheral: peripheral)
             }
-
-            self?.setControllerFor(deskPeripheral: peripheral)
+            self?.updateConnectionLabels()
         }
 
         bluetoothManager.onCentralManagerStateChange = { [weak self] _ in

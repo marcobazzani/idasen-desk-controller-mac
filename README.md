@@ -83,6 +83,11 @@ If a scheduled move would arrive while you're idle longer than the **Activity ti
     2. Hold the physical down button past the bottom; after a second or two it will jog down and back up.
     3. Hold the 'bluetooth' button on the front of the physical controller for a few seconds, until the blue light starts blinking.
 
+The app stops scanning and cancels its desk connection before system sleep. After wake,
+it waits three seconds and for Bluetooth to be powered on before reconnecting. Movement
+and auto-stand timers are cleared on disconnect; the auto-stand cycle starts again when
+the desk reconnects. If a connection fails, opening the popover retries it.
+
 ---
 
 ## Interacting with AppleScript
@@ -161,6 +166,31 @@ xcodebuild -project "Desk Controller.xcodeproj" -scheme "Desk Controller" \
 ```
 
 Releases are produced automatically: pushing a `v*` tag triggers a GitHub Actions workflow that builds an ad-hoc-signed `.app`, zips it, and publishes it as a GitHub Release.
+
+### Testing sleep/wake recovery
+
+Run `bash Tests/run-bluetooth-tests.sh` on macOS with Xcode installed. It compiles the
+production Bluetooth manager and movement controller against a recording Bluetooth
+module, without touching the radio. Checks cover single pending connections, sleep
+cancellation, wake delay, power-off/reset recovery, retries, already-connected desks,
+and movement-timer cleanup. Peripheral discovery, packet contents, and firmware behavior
+still require hardware testing.
+
+For hardware validation, quit the installed app and run the test build alone. Enable
+debug logging as described above, then:
+
+1. Connect to the desk and confirm height updates, up/down, and sit/stand controls.
+2. Close and reopen the lid repeatedly, including a longer sleep. Confirm Wi-Fi and
+   Bluetooth remain usable and desk controls recover after the wake delay.
+3. Repeat with the desk out of range (while scanning or connecting), then bring it
+   back and open the popover to retry. Also check Bluetooth off/on recovery.
+4. With auto-stand enabled, verify reconnection starts a fresh cycle and never resumes
+   an old movement. Check that held movement stops when a connection is lost.
+5. Record macOS/app versions, cycle counts, sleep durations, and any failures alongside
+   the debug log. Compare wireless system logs for new `Centauri-FLRLimit-BT` faults.
+
+Passing these checks on the affected Mac is needed to validate the sleep/wake mitigation;
+the automated checks cannot establish whether an Apple wireless firmware hang is fixed.
 
 
 ## Credits
